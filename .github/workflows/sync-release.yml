@@ -37,13 +37,13 @@ jobs:
             exit 1
           fi
 
-          URL=$(jq -er '
-            .assets[]
-            | select(.name == "ReplixSetup.exe")
-            | .browser_download_url
-          ' release.json)
+          URL=$(jq -er '.html_url | select(type == "string" and length > 0)' release.json)
+          if [[ "$URL" != "https://github.com/$GH_REPO/releases/tag/$TAG" ]]; then
+            echo "Invalid release page URL"
+            exit 1
+          fi
 
-          gh release download "$TAG" \
+          gh release download "$TAG" --repo "$GH_REPO" \
             --pattern "ReplixSetup.exe"
 
           HASH=$(sha256sum ReplixSetup.exe | cut -d ' ' -f1)
@@ -70,8 +70,8 @@ jobs:
             --data-binary @manifest.json \
             > result.json
 
-          jq -e --arg version "$VERSION" \
-            'length == 1 and .[0].version == $version' \
+          jq -e --arg version "$VERSION" --arg url "$URL" --arg hash "$HASH" \
+            'length == 1 and .[0].version == $version and .[0].release_url == $url and .[0].installer_sha256 == $hash' \
             result.json > /dev/null
 
           echo "Replix $VERSION successfully synchronized."
