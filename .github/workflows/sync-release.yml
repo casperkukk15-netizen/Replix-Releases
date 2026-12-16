@@ -1,3 +1,4 @@
+
 name: Sync Replix Release
 
 on:
@@ -29,7 +30,7 @@ jobs:
 
           gh api "repos/$GH_REPO/releases/latest" > release.json
 
-          TAG=$(jq -r '.tag_name' release.json)
+          TAG=$(jq -er '.tag_name' release.json)
           VERSION="${TAG#v}"
 
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -37,9 +38,10 @@ jobs:
             exit 1
           fi
 
-          URL=$(jq -er '.html_url | select(type == "string" and length > 0)' release.json)
+          URL=$(jq -er '.html_url' release.json)
+
           if [[ "$URL" != "https://github.com/$GH_REPO/releases/tag/$TAG" ]]; then
-            echo "Invalid release page URL"
+            echo "Invalid release URL"
             exit 1
           fi
 
@@ -48,16 +50,53 @@ jobs:
 
           HASH=$(sha256sum ReplixSetup.exe | cut -d ' ' -f1)
 
+          SMART_HASH=""
+          SMART_BASE=""
+          SMART_BASE_HASH=""
+
+          if gh release download "$TAG" --repo "$GH_REPO" \
+            --pattern "smart-update.json" &&
+            gh release download "$TAG" --repo "$GH_REPO" \
+            --pattern "ReplixSmartUpdate.exe"; then
+
+            if jq -e --arg version "$VERSION" '
+              .target_version == $version and
+              (.base_version | test("^[0-9]+\\.[0-9]+\\.[0-9]+$")) and
+              (.base_exe_sha256 | test("^[a-fA-F0-9]{64}$")) and
+              (.smart_sha256 | test("^[a-fA-F0-9]{64}$"))
+            ' smart-update.json > /dev/null; then
+
+              ACTUAL=$(sha256sum ReplixSmartUpdate.exe | cut -d ' ' -f1)
+              EXPECTED=$(jq -r '.smart_sha256 | ascii_downcase' smart-update.json)
+              BASE=$(jq -r '.base_version' smart-update.json)
+
+              if [[ "$ACTUAL" == "$EXPECTED" ]] &&
+                 [[ "$BASE" != "$VERSION" ]] &&
+                 [[ "$(printf '%s\n' "$BASE" "$VERSION" | sort -V | tail -1)" == "$VERSION" ]]; then
+                SMART_HASH="$ACTUAL"
+                SMART_BASE="$BASE"
+                SMART_BASE_HASH=$(jq -r '.base_exe_sha256 | ascii_downcase' smart-update.json)
+                echo "Smart Update verified."
+              fi
+            fi
+          fi
+
           jq -n \
             --arg version "$VERSION" \
             --arg url "$URL" \
             --arg hash "$HASH" \
+            --arg smart "$SMART_HASH" \
+            --arg base "$SMART_BASE" \
+            --arg basehash "$SMART_BASE_HASH" \
             --slurpfile release release.json \
             '{
               version: $version,
               release_url: $url,
               installer_sha256: $hash,
-              notes: (($release[0].body // "")[0:1900])
+              notes: (($release[0].body // "")[0:1900]),
+              smart_sha256: (if $smart == "" then null else $smart end),
+              smart_base_version: (if $base == "" then null else $base end),
+              smart_base_exe_sha256: (if $basehash == "" then null else $basehash end)
             }' > manifest.json
 
           curl --fail-with-body --silent --show-error \
@@ -70,8 +109,11 @@ jobs:
             --data-binary @manifest.json \
             > result.json
 
-          jq -e --arg version "$VERSION" --arg url "$URL" --arg hash "$HASH" \
-            'length == 1 and .[0].version == $version and .[0].release_url == $url and .[0].installer_sha256 == $hash' \
-            result.json > /dev/null
+          jq -e --slurpfile expected manifest.json '
+            length == 1 and
+            (.[0] | . as $row |
+              $expected[0] | to_entries |
+              all(. as $entry | $row[$entry.key] == $entry.value))
+          ' result.json > /dev/null
 
           echo "Replix $VERSION successfully synchronized."
