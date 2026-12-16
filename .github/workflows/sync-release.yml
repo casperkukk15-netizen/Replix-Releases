@@ -1,4 +1,3 @@
-
 name: Sync Replix Release
 
 on:
@@ -16,7 +15,7 @@ concurrency:
 jobs:
   sync-release:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 20
     steps:
       - name: Sync latest stable release
         env:
@@ -27,93 +26,87 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           gh api "repos/$GH_REPO/releases/latest" > release.json
-
+          ID=$(jq -er '.id | select(type == "number")' release.json)
           TAG=$(jq -er '.tag_name' release.json)
           VERSION="${TAG#v}"
-
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Invalid release version"
-            exit 1
+          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$ ]]; then
+            echo "Invalid release version"; exit 1
           fi
-
           URL=$(jq -er '.html_url' release.json)
-
           if [[ "$URL" != "https://github.com/$GH_REPO/releases/tag/$TAG" ]]; then
-            echo "Invalid release URL"
-            exit 1
+            echo "Invalid release page URL"; exit 1
           fi
-
-          gh release download "$TAG" --repo "$GH_REPO" \
-            --pattern "ReplixSetup.exe"
-
+          jq -e '.draft == false and .prerelease == false and ([.assets[] | select(.name == "ReplixSetup.exe" and .state == "uploaded")] | length == 1)' release.json >/dev/null
+          gh release download "$TAG" --repo "$GH_REPO" --pattern 'ReplixSetup.exe'
           HASH=$(sha256sum ReplixSetup.exe | cut -d ' ' -f1)
-
-          SMART_HASH=""
-          SMART_BASE=""
-          SMART_BASE_HASH=""
-
-          if gh release download "$TAG" --repo "$GH_REPO" \
-            --pattern "smart-update.json" &&
-            gh release download "$TAG" --repo "$GH_REPO" \
-            --pattern "ReplixSmartUpdate.exe"; then
-
-            if jq -e --arg version "$VERSION" '
-              .target_version == $version and
-              (.base_version | test("^[0-9]+\\.[0-9]+\\.[0-9]+$")) and
-              (.base_exe_sha256 | test("^[a-fA-F0-9]{64}$")) and
-              (.smart_sha256 | test("^[a-fA-F0-9]{64}$"))
-            ' smart-update.json > /dev/null; then
-
-              ACTUAL=$(sha256sum ReplixSmartUpdate.exe | cut -d ' ' -f1)
-              EXPECTED=$(jq -r '.smart_sha256 | ascii_downcase' smart-update.json)
-              BASE=$(jq -r '.base_version' smart-update.json)
-
-              if [[ "$ACTUAL" == "$EXPECTED" ]] &&
-                 [[ "$BASE" != "$VERSION" ]] &&
-                 [[ "$(printf '%s\n' "$BASE" "$VERSION" | sort -V | tail -1)" == "$VERSION" ]]; then
-                SMART_HASH="$ACTUAL"
-                SMART_BASE="$BASE"
-                SMART_BASE_HASH=$(jq -r '.base_exe_sha256 | ascii_downcase' smart-update.json)
-                echo "Smart Update verified."
+          SMART_HASH=""; SMART_BASE=""; SMART_BASE_HASH=""
+          printf 'null\n' > compat.json
+          # Legacy single-base metadata (39.0.5) is supported. RC364 metadata
+          # must also bind the full installer, target EXE and runtime inventory.
+          if jq -e '([.assets[] | select(.name == "smart-update.json" and .state == "uploaded" and .size > 0 and .size <= 250000)] | length == 1) and ([.assets[] | select(.name == "ReplixSmartUpdate.exe" and .state == "uploaded")] | length == 1)' release.json >/dev/null &&
+             gh release download "$TAG" --repo "$GH_REPO" --pattern 'smart-update.json' &&
+             gh release download "$TAG" --repo "$GH_REPO" --pattern 'ReplixSmartUpdate.exe' &&
+             [[ $(wc -c < smart-update.json) -le 250000 ]]; then
+            ACTUAL=$(sha256sum ReplixSmartUpdate.exe | cut -d ' ' -f1)
+            if jq -e --arg version "$VERSION" --arg smart "$ACTUAL" --arg full "$HASH" '
+              def ver: type == "string" and test("^(0|[1-9][0-9]{0,3})\\.(0|[1-9][0-9]{0,3})\\.(0|[1-9][0-9]{0,3})$");
+              def numver: split(".") | map(tonumber);
+              def hex: type == "string" and test("^[0-9a-f]{64}$");
+              def safe_path:
+                type == "string" and length > 0 and length <= 240 and test("^[A-Za-z0-9._ ()+@/-]+$") and
+                (ascii_downcase as $p | ["replix.exe","uninstall.exe","replix.smart-previous.exe","replix.smart-staged.exe"] | index($p) | not) and
+                (split("/") | all(length > 0 and . != "." and . != ".." and (startswith(" ") | not) and (endswith(" ") | not) and (endswith(".") | not) and (split(".")[0] | ascii_downcase | test("^(con|prn|aux|nul|com[0-9]|lpt[0-9])$") | not)));
+              type == "object" and .target_version == $version and .smart_sha256 == $smart and
+              (.base_version | ver and (numver < ($version | numver))) and (.base_exe_sha256 | hex) and
+              (if has("schema") then
+                .schema == 1 and .installer_sha256 == $full and (.target_exe_sha256 | hex) and
+                (.bases | type == "array" and length >= 1 and length <= 64) and
+                (.runtime | type == "array" and length >= 1 and length <= 1024) and
+                (.bases | all(type == "object" and (.version | ver and (numver < ($version | numver))) and (.exe_sha256 | hex))) and
+                (.bases | (map(.version + ":" + .exe_sha256) | unique | length) == length) and
+                (. as $m | any(.bases[]; .version == $m.base_version and .exe_sha256 == $m.base_exe_sha256)) and
+                (.runtime | all(type == "object" and (.path | safe_path) and (.sha256 | hex))) and
+                (.runtime | (map(.path | ascii_downcase) | unique | length) == length)
+              else
+                (has("bases") | not) and (has("runtime") | not)
+              end)
+            ' smart-update.json >/dev/null; then
+              SMART_HASH="$ACTUAL"
+              SMART_BASE=$(jq -r '.base_version' smart-update.json)
+              SMART_BASE_HASH=$(jq -r '.base_exe_sha256' smart-update.json)
+              if jq -e '.schema == 1' smart-update.json >/dev/null; then
+                # Limit stored metadata to the understood schema.
+                jq -c '{schema,target_version,target_exe_sha256,installer_sha256,smart_sha256,base_version,base_exe_sha256,bases:[.bases[]|{version,exe_sha256}],runtime:[.runtime[]|{path,sha256}]}' smart-update.json > compat.json
               fi
+              echo "Verified smart update; legacy base $SMART_BASE."
+            else
+              echo "Invalid smart update metadata or hash: full installer only."
             fi
+          else
+            echo "No valid smart update assets: full installer only."
           fi
-
-          jq -n \
-            --arg version "$VERSION" \
-            --arg url "$URL" \
-            --arg hash "$HASH" \
-            --arg smart "$SMART_HASH" \
-            --arg base "$SMART_BASE" \
-            --arg basehash "$SMART_BASE_HASH" \
-            --slurpfile release release.json \
-            '{
-              version: $version,
-              release_url: $url,
-              installer_sha256: $hash,
-              notes: (($release[0].body // "")[0:1900]),
-              smart_sha256: (if $smart == "" then null else $smart end),
-              smart_base_version: (if $base == "" then null else $base end),
-              smart_base_exe_sha256: (if $basehash == "" then null else $basehash end)
-            }' > manifest.json
-
+          jq -n --arg version "$VERSION" --arg url "$URL" --arg hash "$HASH" \
+            --arg smart "$SMART_HASH" --arg base "$SMART_BASE" --arg basehash "$SMART_BASE_HASH" \
+            --slurpfile release release.json --slurpfile compat compat.json '
+            {version:$version,release_url:$url,installer_sha256:$hash,
+             notes:(($release[0].body // "")[0:1900]),
+             smart_sha256:(if $smart == "" then null else $smart end),
+             smart_base_version:(if $base == "" then null else $base end),
+             smart_base_exe_sha256:(if $basehash == "" then null else $basehash end),
+             smart_compat:$compat[0]}' > manifest.json
+          # Avoid publishing a stale manifest if a newer release was selected
+          # while the installers were downloading.
+          [[ "$(gh api "repos/$GH_REPO/releases/latest" --jq '.id')" == "$ID" ]]
           curl --fail-with-body --silent --show-error \
-            --request PATCH \
-            "$SUPABASE_URL/rest/v1/replix_release_manifest?id=eq.stable" \
+            --request PATCH "$SUPABASE_URL/rest/v1/replix_release_manifest?id=eq.stable" \
             --header "apikey: $SUPABASE_KEY" \
             --header "Authorization: Bearer $SUPABASE_KEY" \
             --header "Content-Type: application/json" \
             --header "Prefer: return=representation" \
-            --data-binary @manifest.json \
-            > result.json
-
+            --data-binary @manifest.json > result.json
           jq -e --slurpfile expected manifest.json '
-            length == 1 and
-            (.[0] | . as $row |
-              $expected[0] | to_entries |
-              all(. as $entry | $row[$entry.key] == $entry.value))
-          ' result.json > /dev/null
-
+            type == "array" and length == 1 and
+            (.[0] | . as $row | $expected[0] | to_entries |
+              all(. as $entry | $row[$entry.key] == $entry.value))' result.json >/dev/null
           echo "Replix $VERSION successfully synchronized."
